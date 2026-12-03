@@ -11,7 +11,17 @@ import (
 // DecodeCustomTypeFunc allows for registering/overriding types to be parsed.
 type DecodeCustomTypeFunc func([]string) (interface{}, error)
 
-// DecodeErrors is a map of errors encountered during form decoding
+// DecodeErrors is a map of errors encountered during form decoding.
+//
+// Keys are the namespace path of the failing value: a struct field name
+// ("Name"), a dotted nested path ("Address.City"), or a bracket element path
+// ("Items[1]", "Map[key]"). Element-level failures in repeated-value slices are
+// reported under their positional element key regardless of whether the input
+// used repeated keys ("Items=1&Items=bad") or indexed keys
+// ("Items[0]=1&Items[1]=bad"), so every failing element is retained instead of
+// later errors overwriting earlier ones at the shared parent key. Structural
+// errors about a whole group (e.g. an out-of-range or non-numeric index) stay
+// keyed by the parent namespace.
 type DecodeErrors map[string]error
 
 func (d DecodeErrors) Error() string {
@@ -176,6 +186,12 @@ func (d *Decoder) Decode(v interface{}, values url.Values) (err error) {
 	dec := d.dataPool.Get().(*decoder)
 	dec.values = values
 	dec.dm = dec.dm[0:0]
+	dec.mapParsed = false
+	if dec.overlay == nil {
+		dec.overlay = make(map[string][]string)
+	} else {
+		clear(dec.overlay)
+	}
 
 	val = val.Elem()
 	typ := val.Type()

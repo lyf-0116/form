@@ -527,15 +527,17 @@ func TestDecoderBool(t *testing.T) {
 	test.BoolArray = make([]bool, 4)
 
 	decoder := NewDecoder()
-	errs := decoder.Decode(&test, values)
-	Equal(t, errs, nil)
+	err := decoder.Decode(&test, values)
+	errs, ok := err.(DecodeErrors)
+	Equal(t, ok, true)
+	Equal(t, len(errs), 1)
+	Equal(t, errs["BoolPtrEmpty"].Error(), "invalid boolean value '' type 'bool' namespace 'BoolPtrEmpty'")
 
 	Equal(t, test.Bool, true)
 
 	Equal(t, *test.BoolPtr, true)
 	Equal(t, test.BoolPtrNil, nil)
-	NotEqual(t, test.BoolPtrEmpty, nil)
-	Equal(t, *test.BoolPtrEmpty, false)
+	Equal(t, test.BoolPtrEmpty, nil)
 
 	Equal(t, len(test.BoolArray), 7)
 	Equal(t, test.BoolArray[0], false)
