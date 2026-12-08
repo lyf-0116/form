@@ -4,9 +4,7 @@ import type {
   FormValidateOrFn,
 } from './FormApi'
 import type { DeepKeys } from './util-types'
-import type { AnyFieldLikeMeta } from './types'
-
-type ValueFieldMode = 'insert' | 'remove' | 'swap' | 'move'
+import type { AnyFieldLikeMeta, AnyFieldLikeMetaBase } from './types'
 
 export const defaultFieldMeta: AnyFieldLikeMeta = {
   isValidating: false,
@@ -59,10 +57,73 @@ export function metaHelper<
    * `length` alone cannot detect (e.g. swaps and moves).
    */
   function bumpArrayVersion(field: DeepKeys<TFormData>) {
-    const currentMeta = formApi.getFieldMeta(field) ?? defaultFieldMeta
-    formApi.setFieldMeta(field, {
-      ...currentMeta,
-      _arrayVersion: (currentMeta._arrayVersion || 0) + 1,
+    formApi.baseStore.setState((prev) => {
+      const currentMeta =
+        (prev.fieldMetaBase[field] as AnyFieldLikeMetaBase | undefined) ??
+        defaultFieldMeta
+      return {
+        ...prev,
+        fieldMetaBase: {
+          ...prev.fieldMetaBase,
+          [field]: {
+            ...currentMeta,
+            _arrayVersion: (currentMeta._arrayVersion || 0) + 1,
+          },
+        },
+      }
+    })
+  }
+
+  /**
+   * Rewrite `fieldMetaBase` in a single store update. Array operations touch
+   * every shifted row, so applying the shift through `setFieldMeta` would
+   * recompute the whole form state once per field and leave subscribers
+   * observing half-shifted state.
+   */
+  function updateArrayMeta(
+    field: DeepKeys<TFormData>,
+    transform: (
+      index: number | undefined,
+      fieldKey: string,
+      meta: AnyFieldLikeMetaBase,
+    ) => Array<[string, AnyFieldLikeMetaBase]>,
+  ) {
+    formApi.baseStore.setState((prev) => {
+      const prevMeta = prev.fieldMetaBase as unknown as Record<
+        string,
+        AnyFieldLikeMetaBase
+      >
+      const nextMeta: Record<string, AnyFieldLikeMetaBase> = {}
+
+      for (const fieldKey in prevMeta) {
+        const meta = prevMeta[fieldKey]!
+        const index = getOwnIndex(field, fieldKey)
+
+        if (index === undefined) {
+          nextMeta[fieldKey] = meta
+          continue
+        }
+
+        for (const [nextKey, nextFieldMeta] of transform(
+          index,
+          fieldKey,
+          meta,
+        )) {
+          nextMeta[nextKey] = nextFieldMeta
+        }
+      }
+
+      const currentMeta =
+        nextMeta[field] ?? (defaultFieldMeta as AnyFieldLikeMetaBase)
+      nextMeta[field] = {
+        ...currentMeta,
+        _arrayVersion: (currentMeta._arrayVersion || 0) + 1,
+      }
+
+      return {
+        ...prev,
+        fieldMetaBase: nextMeta as never,
+      }
     })
   }
 
@@ -74,59 +135,50 @@ export function metaHelper<
     fromIndex: number,
     toIndex: number,
   ) {
-    bumpArrayVersion(field)
-    const affectedFields = getAffectedFields(field, fromIndex, 'move', toIndex)
-
-    const startIndex = Math.min(fromIndex, toIndex)
-    const endIndex = Math.max(fromIndex, toIndex)
-    for (let i = startIndex; i <= endIndex; i++) {
-      const path = getFieldPath(field, i)
-
-      if (!affectedFields.includes(path)) {
-        affectedFields.push(path)
+    updateArrayMeta(field, (index, fieldKey, meta) => {
+      if (index === undefined) {
+        return [[fieldKey, meta]]
       }
-    }
 
-    // Store the original field meta that will be reapplied at the destination index
-    const fromFields = Object.keys(formApi.fieldInfo).reduce(
-      (fieldMap, fieldKey) => {
-        if (fieldKey.startsWith(getFieldPath(field, fromIndex))) {
-          fieldMap.set(
-            fieldKey as DeepKeys<TFormData>,
-            formApi.getFieldMeta(fieldKey as DeepKeys<TFormData>),
-          )
+      let nextIndex = index
+      if (fromIndex < toIndex) {
+        if (index === fromIndex) {
+          nextIndex = toIndex
+        } else if (index > fromIndex && index <= toIndex) {
+          nextIndex = index - 1
         }
-        return fieldMap
-      },
-      new Map<DeepKeys<TFormData>, AnyFieldLikeMeta | undefined>(),
-    )
-
-    shiftMeta(field, affectedFields, fromIndex < toIndex ? 'up' : 'down')
-
-    // Reapply the stored field meta at the destination index
-    Object.keys(formApi.fieldInfo)
-      .filter((fieldKey) => fieldKey.startsWith(getFieldPath(field, toIndex)))
-      .forEach((fieldKey) => {
-        const fromKey = fieldKey.replace(
-          getFieldPath(field, toIndex),
-          getFieldPath(field, fromIndex),
-        ) as DeepKeys<TFormData>
-
-        const fromMeta = fromFields.get(fromKey)
-        if (fromMeta) {
-          formApi.setFieldMeta(fieldKey as DeepKeys<TFormData>, fromMeta)
+      } else if (fromIndex > toIndex) {
+        if (index === fromIndex) {
+          nextIndex = toIndex
+        } else if (index > toIndex && index <= fromIndex) {
+          nextIndex = index + 1
         }
-      })
+      }
+
+      return [[setIndex(field, fieldKey, nextIndex), meta]]
+    })
   }
 
   /**
    * Handle the meta shift from removing a field at the specified index.
    */
   function handleArrayRemove(field: DeepKeys<TFormData>, index: number) {
-    bumpArrayVersion(field)
-    const affectedFields = getAffectedFields(field, index, 'remove')
-
-    shiftMeta(field, affectedFields, 'up')
+    updateArrayMeta(field, (currIndex, fieldKey, meta) => {
+      if (currIndex === undefined) {
+        return [[fieldKey, meta]]
+      }
+      if (currIndex === index) {
+        return []
+      }
+      return [
+        [
+          currIndex > index
+            ? setIndex(field, fieldKey, currIndex - 1)
+            : fieldKey,
+          meta,
+        ],
+      ]
+    })
   }
 
   /**
@@ -137,28 +189,17 @@ export function metaHelper<
     index: number,
     secondIndex: number,
   ) {
-    bumpArrayVersion(field)
-    const affectedFields = getAffectedFields(field, index, 'swap', secondIndex)
-
-    affectedFields.forEach((fieldKey) => {
-      if (!fieldKey.toString().startsWith(getFieldPath(field, index))) {
-        return
+    updateArrayMeta(field, (currIndex, fieldKey, meta) => {
+      if (currIndex === undefined) {
+        return [[fieldKey, meta]]
       }
-
-      const swappedKey = fieldKey
-        .toString()
-        .replace(
-          getFieldPath(field, index),
-          getFieldPath(field, secondIndex),
-        ) as DeepKeys<TFormData>
-
-      const [meta1, meta2] = [
-        formApi.getFieldMeta(fieldKey),
-        formApi.getFieldMeta(swappedKey),
-      ]
-
-      if (meta1) formApi.setFieldMeta(swappedKey, meta1)
-      if (meta2) formApi.setFieldMeta(fieldKey, meta2)
+      if (currIndex === index) {
+        return [[setIndex(field, fieldKey, secondIndex), meta]]
+      }
+      if (currIndex === secondIndex) {
+        return [[setIndex(field, fieldKey, index), meta]]
+      }
+      return [[fieldKey, meta]]
     })
   }
 
@@ -166,103 +207,55 @@ export function metaHelper<
    * Handle the meta shift from inserting a field at the specified index.
    */
   function handleArrayInsert(field: DeepKeys<TFormData>, insertIndex: number) {
-    bumpArrayVersion(field)
-    const affectedFields = getAffectedFields(field, insertIndex, 'insert')
-
-    shiftMeta(field, affectedFields, 'down')
-
-    affectedFields.forEach((fieldKey) => {
-      if (fieldKey.toString().startsWith(getFieldPath(field, insertIndex))) {
-        formApi.setFieldMeta(fieldKey, getEmptyFieldMeta())
+    updateArrayMeta(field, (currIndex, fieldKey, meta) => {
+      if (currIndex === undefined) {
+        return [[fieldKey, meta]]
       }
+
+      const entries: Array<[string, AnyFieldLikeMetaBase]> = []
+      if (currIndex === insertIndex) {
+        // The previous row at this index moves down; the inserted row starts
+        // with empty interaction/error state.
+        entries.push([fieldKey, getEmptyFieldMeta()])
+      }
+      entries.push([
+        currIndex >= insertIndex
+          ? setIndex(field, fieldKey, currIndex + 1)
+          : fieldKey,
+        meta,
+      ])
+      return entries
     })
   }
 
-  function getFieldPath(
-    field: DeepKeys<TFormData>,
-    index: number,
-  ): DeepKeys<TFormData> {
-    return `${field}[${index}]` as DeepKeys<TFormData>
-  }
-
-  function getAffectedFields(
-    field: DeepKeys<TFormData>,
-    index: number,
-    mode: ValueFieldMode,
-    secondIndex?: number,
-  ): DeepKeys<TFormData>[] {
-    const affectedFieldKeys = [getFieldPath(field, index)]
-
-    switch (mode) {
-      case 'swap':
-        affectedFieldKeys.push(getFieldPath(field, secondIndex!))
-        break
-      case 'move': {
-        const [startIndex, endIndex] = [
-          Math.min(index, secondIndex!),
-          Math.max(index, secondIndex!),
-        ]
-        for (let i = startIndex; i <= endIndex; i++) {
-          affectedFieldKeys.push(getFieldPath(field, i))
-        }
-        break
-      }
-      default: {
-        const currentValue = formApi.getFieldValue(field)
-        const fieldItems = Array.isArray(currentValue)
-          ? (currentValue as Array<unknown>).length
-          : 0
-        for (let i = index + 1; i < fieldItems; i++) {
-          affectedFieldKeys.push(getFieldPath(field, i))
-        }
-        break
-      }
-    }
-
-    return Object.keys(formApi.fieldInfo).filter((fieldKey) =>
-      affectedFieldKeys.some((key) => fieldKey.startsWith(key)),
-    ) as DeepKeys<TFormData>[]
-  }
-
-  function updateIndex(
+  function getOwnIndex(
     field: DeepKeys<TFormData>,
     fieldKey: string,
-    direction: 'up' | 'down',
-  ): DeepKeys<TFormData> {
+  ): number | undefined {
     // Only the index belonging to `field` may move; a nested array field such
     // as `teams[0].members` carries indices of its own that must stay put.
     const prefix = `${field}[`
     const closing = fieldKey.indexOf(']', prefix.length)
     if (!fieldKey.startsWith(prefix) || closing === -1) {
-      return fieldKey as DeepKeys<TFormData>
+      return undefined
     }
 
-    const currIndex = parseInt(fieldKey.slice(prefix.length, closing), 10)
-    const newIndex =
-      direction === 'up' ? currIndex + 1 : Math.max(0, currIndex - 1)
-
-    return `${prefix}${newIndex}${fieldKey.slice(closing)}` as DeepKeys<TFormData>
+    const index = Number(fieldKey.slice(prefix.length, closing))
+    return Number.isInteger(index) && index >= 0 ? index : undefined
   }
 
-  function shiftMeta(
+  function setIndex(
     field: DeepKeys<TFormData>,
-    fields: DeepKeys<TFormData>[],
-    direction: 'up' | 'down',
-  ) {
-    const sortedFields = direction === 'up' ? fields : [...fields].reverse()
-
-    sortedFields.forEach((fieldKey) => {
-      const nextFieldKey = updateIndex(field, fieldKey.toString(), direction)
-      const nextFieldMeta = formApi.getFieldMeta(nextFieldKey)
-      if (nextFieldMeta) {
-        formApi.setFieldMeta(fieldKey, nextFieldMeta)
-      } else {
-        formApi.setFieldMeta(fieldKey, getEmptyFieldMeta())
-      }
-    })
+    fieldKey: string,
+    index: number,
+  ): string {
+    const prefix = `${field}[`
+    const closing = fieldKey.indexOf(']', prefix.length)
+    return `${prefix}${index}${fieldKey.slice(closing)}`
   }
 
-  const getEmptyFieldMeta = (): AnyFieldLikeMeta => defaultFieldMeta
+  const getEmptyFieldMeta = (): AnyFieldLikeMetaBase =>
+    defaultFieldMeta as AnyFieldLikeMetaBase
 
   return {
     bumpArrayVersion,

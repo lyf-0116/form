@@ -1,7 +1,7 @@
 'use client'
 
 import { useMemo, useState } from 'react'
-import { useSelector } from '@tanstack/react-store'
+import { shallow, useSelector } from '@tanstack/react-store'
 import { FieldApi, functionalUpdate } from '@tanstack/form-core'
 import { useIsomorphicLayoutEffect } from './useIsomorphicLayoutEffect'
 import type {
@@ -196,37 +196,20 @@ export function useField<
 
   // For array mode, only track length changes to avoid re-renders when child properties change
   // See: https://github.com/TanStack/form/issues/1925
-  const reactiveStateValue = useSelector(
+  const reactiveFieldState = useSelector(
     fieldApi.store,
-    (opts.mode === 'array'
-      ? (state) => state.meta._arrayVersion || 0
-      : (state) => state.value) as (
-      state: typeof fieldApi.state,
-    ) => TData | number,
-  )
-  const reactiveMetaIsTouched = useSelector(
-    fieldApi.store,
-    (state) => state.meta.isTouched,
-  )
-  const reactiveMetaIsBlurred = useSelector(
-    fieldApi.store,
-    (state) => state.meta.isBlurred,
-  )
-  const reactiveMetaIsDirty = useSelector(
-    fieldApi.store,
-    (state) => state.meta.isDirty,
-  )
-  const reactiveMetaErrorMap = useSelector(
-    fieldApi.store,
-    (state) => state.meta.errorMap,
-  )
-  const reactiveMetaErrorSourceMap = useSelector(
-    fieldApi.store,
-    (state) => state.meta.errorSourceMap,
-  )
-  const reactiveMetaIsValidating = useSelector(
-    fieldApi.store,
-    (state) => state.meta.isValidating,
+    (state) => ({
+      value: (opts.mode === 'array'
+        ? state.meta._arrayVersion || 0
+        : state.value) as TData | number,
+      isTouched: state.meta.isTouched,
+      isBlurred: state.meta.isBlurred,
+      isDirty: state.meta.isDirty,
+      errorMap: state.meta.errorMap,
+      errorSourceMap: state.meta.errorSourceMap,
+      isValidating: state.meta.isValidating,
+    }),
+    { compare: shallow },
   )
 
   // This makes me sad, but if I understand correctly, this is what we have to do for reactivity to work properly with React compiler.
@@ -238,16 +221,18 @@ export function useField<
           // For array mode, reactiveStateValue is the length (for reactivity tracking),
           // so we need to get the actual value from fieldApi
           value:
-            opts.mode === 'array' ? fieldApi.state.value : reactiveStateValue,
+            opts.mode === 'array'
+              ? fieldApi.state.value
+              : reactiveFieldState.value,
           get meta() {
             return {
               ...fieldApi.state.meta,
-              isTouched: reactiveMetaIsTouched,
-              isBlurred: reactiveMetaIsBlurred,
-              isDirty: reactiveMetaIsDirty,
-              errorMap: reactiveMetaErrorMap,
-              errorSourceMap: reactiveMetaErrorSourceMap,
-              isValidating: reactiveMetaIsValidating,
+              isTouched: reactiveFieldState.isTouched,
+              isBlurred: reactiveFieldState.isBlurred,
+              isDirty: reactiveFieldState.isDirty,
+              errorMap: reactiveFieldState.errorMap,
+              errorSourceMap: reactiveFieldState.errorSourceMap,
+              isValidating: reactiveFieldState.isValidating,
             } satisfies AnyFieldMeta
           },
         } satisfies AnyFieldApi['state']
@@ -281,17 +266,7 @@ export function useField<
     > = reactiveFieldApi as never
 
     return extendedApi
-  }, [
-    fieldApi,
-    opts.mode,
-    reactiveStateValue,
-    reactiveMetaIsTouched,
-    reactiveMetaIsBlurred,
-    reactiveMetaIsDirty,
-    reactiveMetaErrorMap,
-    reactiveMetaErrorSourceMap,
-    reactiveMetaIsValidating,
-  ])
+  }, [fieldApi, opts.mode, reactiveFieldState])
 
   useIsomorphicLayoutEffect(fieldApi.mount, [fieldApi])
 

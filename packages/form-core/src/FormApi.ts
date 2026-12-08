@@ -1160,27 +1160,41 @@ export class FormApi<
 
     this.baseStore = createStore(baseStoreVal) as never
 
-    let prevBaseStore:
-      | BaseFormState<
-          TFormData,
-          TOnMount,
-          TOnChange,
-          TOnChangeAsync,
-          TOnBlur,
-          TOnBlurAsync,
-          TOnSubmit,
-          TOnSubmitAsync,
-          TOnDynamic,
-          TOnDynamicAsync,
-          TOnServer
-        >
+    let lastFieldMetaBase:
+      | Record<string, AnyFieldLikeMetaBase | undefined>
       | undefined = undefined
+    let lastValues: unknown = undefined
+    let lastDefaultValues: unknown = undefined
+    let lastValuesByField: Record<string, unknown> = {}
+    let lastDefaultValueByField: Record<string, unknown> = {}
 
     this.fieldMetaDerived = createStore(
       (prevVal: Record<DeepKeys<TFormData>, AnyFieldLikeMeta> | undefined) => {
         const currBaseStore = this.baseStore.get()
 
+        const currFieldMetaBase = currBaseStore.fieldMetaBase as unknown as Record<
+          string,
+          AnyFieldLikeMetaBase | undefined
+        >
+        const fieldNames = Object.keys(currFieldMetaBase)
+        const prevFieldMeta = prevVal ?? {}
+        const valuesChanged = lastValues !== currBaseStore.values
+        const defaultValuesChanged =
+          lastDefaultValues !== this.options.defaultValues
+
+        if (!fieldNames.length) {
+          lastFieldMetaBase = currFieldMetaBase
+          lastValues = currBaseStore.values
+          lastDefaultValues = this.options.defaultValues
+          lastValuesByField = {}
+          lastDefaultValueByField = {}
+          return {} as Record<DeepKeys<TFormData>, AnyFieldLikeMeta>
+        }
+
         let originalMetaCount = 0
+        let valueMapsChanged = false
+        const nextValuesByField: Record<string, unknown> = {}
+        const nextDefaultValueByField: Record<string, unknown> = {}
 
         const fieldMeta: FormState<
           TFormData,
@@ -1196,24 +1210,59 @@ export class FormApi<
           TOnServer
         >['fieldMeta'] = {}
 
-        for (const fieldName of Object.keys(
-          currBaseStore.fieldMetaBase,
-        ) as Array<keyof typeof currBaseStore.fieldMetaBase>) {
-          const currBaseMeta = currBaseStore.fieldMetaBase[
-            fieldName as never
-          ] as AnyFieldLikeMetaBase
-
-          const prevBaseMeta = prevBaseStore?.fieldMetaBase[
-            fieldName as never
-          ] as AnyFieldLikeMetaBase | undefined
-
+        for (const fieldName of fieldNames) {
+          const currBaseMeta = currFieldMetaBase[fieldName]!
+          const prevBaseMeta = lastFieldMetaBase?.[fieldName]
           const prevFieldInfo =
             prevVal?.[fieldName as never as keyof typeof prevVal]
 
-          const curFieldVal = getBy(currBaseStore.values, fieldName)
+          const hadPrevValue = fieldName in lastValuesByField
+          const curFieldVal =
+            valuesChanged || !hadPrevValue
+              ? getBy(currBaseStore.values, fieldName)
+              : lastValuesByField[fieldName]
+          const valueChanged =
+            !hadPrevValue || !Object.is(curFieldVal, lastValuesByField[fieldName])
+          nextValuesByField[fieldName] = curFieldVal
+          if (valueChanged) valueMapsChanged = true
+
+          const fieldInstance = this.getFieldInfo(
+            fieldName as DeepKeys<TFormData>,
+          ).instance
+          const hadPrevDefault = fieldName in lastDefaultValueByField
+          const defaultValue =
+            fieldInstance?.options.defaultValue !== undefined
+              ? fieldInstance.options.defaultValue
+              : !hadPrevDefault || defaultValuesChanged
+                ? getBy(this.options.defaultValues, fieldName)
+                : lastDefaultValueByField[fieldName]
+          const defaultChanged =
+            !hadPrevDefault ||
+            defaultValuesChanged ||
+            !Object.is(
+              defaultValue,
+              lastDefaultValueByField[fieldName],
+            )
+          nextDefaultValueByField[fieldName] = defaultValue
+          if (defaultChanged) valueMapsChanged = true
+
+          const baseChanged =
+            !prevBaseMeta || currBaseMeta !== prevBaseMeta
+
+          if (
+            prevFieldInfo &&
+            !baseChanged &&
+            !valueChanged &&
+            !defaultChanged
+          ) {
+            fieldMeta[fieldName] = prevFieldInfo
+            originalMetaCount++
+            continue
+          }
 
           let fieldErrors = prevFieldInfo?.errors
           if (
+            !prevFieldInfo ||
             !prevBaseMeta ||
             currBaseMeta.errorMap !== prevBaseMeta.errorMap
           ) {
@@ -1223,8 +1272,6 @@ export class FormApi<
             )
 
             // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-            const fieldInstance = this.getFieldInfo(fieldName)?.instance
-
             if (!fieldInstance || !fieldInstance.options.disableErrorFlat) {
               fieldErrors = fieldErrors.flat(1)
             }
@@ -1233,25 +1280,7 @@ export class FormApi<
           // As primitives, we don't need to aggressively persist the same referential value for performance reasons
           const isFieldValid = !isNonEmptyArray(fieldErrors)
           const isFieldPristine = !currBaseMeta.isDirty
-          const isDefaultValue = evaluate(
-            curFieldVal,
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-            this.getFieldInfo(fieldName)?.instance?.options.defaultValue ??
-              getBy(this.options.defaultValues, fieldName),
-          )
-
-          if (
-            prevFieldInfo &&
-            prevFieldInfo.isPristine === isFieldPristine &&
-            prevFieldInfo.isValid === isFieldValid &&
-            prevFieldInfo.isDefaultValue === isDefaultValue &&
-            prevFieldInfo.errors === fieldErrors &&
-            currBaseMeta === prevBaseMeta
-          ) {
-            fieldMeta[fieldName] = prevFieldInfo
-            originalMetaCount++
-            continue
-          }
+          const isDefaultValue = evaluate(curFieldVal, defaultValue)
 
           fieldMeta[fieldName] = {
             ...currBaseMeta,
@@ -1262,16 +1291,20 @@ export class FormApi<
           } satisfies AnyFieldLikeMeta as AnyFieldLikeMeta
         }
 
-        if (!Object.keys(currBaseStore.fieldMetaBase).length) return fieldMeta
+        lastFieldMetaBase = currFieldMetaBase
+        lastValues = currBaseStore.values
+        lastDefaultValues = this.options.defaultValues
+        lastValuesByField = nextValuesByField
+        lastDefaultValueByField = nextDefaultValueByField
 
         if (
           prevVal &&
-          originalMetaCount === Object.keys(currBaseStore.fieldMetaBase).length
+          originalMetaCount === fieldNames.length &&
+          !valueMapsChanged &&
+          Object.keys(prevFieldMeta).length === fieldNames.length
         ) {
           return prevVal
         }
-
-        prevBaseStore = this.baseStore.get()
 
         return fieldMeta
       },
@@ -2658,23 +2691,29 @@ export class FormApi<
     const dontValidate = opts?.dontValidate ?? false
 
     batch(() => {
-      if (!dontUpdateMeta) {
-        this.setFieldMeta(field, (prev) => ({
-          ...prev,
-          isTouched: true,
-          isDirty: true,
-          errorMap: {
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-            ...prev?.errorMap,
-            onMount: undefined,
-          },
-        }))
-      }
-
       this.baseStore.setState((prev) => {
+        let fieldMetaBase = prev.fieldMetaBase
+        if (!dontUpdateMeta) {
+          const prevFieldMeta = prev.fieldMetaBase[field]
+          fieldMetaBase = {
+            ...prev.fieldMetaBase,
+            [field]: {
+              ...prevFieldMeta,
+              isTouched: true,
+              isDirty: true,
+              errorMap: {
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+                ...prevFieldMeta?.errorMap,
+                onMount: undefined,
+              },
+            },
+          }
+        }
+
         return {
           ...prev,
           values: setBy(prev.values, field, updater),
+          fieldMetaBase,
         }
       })
     })
