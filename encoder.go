@@ -43,7 +43,8 @@ func (e *encoder) traverseStruct(v reflect.Value, namespace []byte, idx int) {
 
 	// anonymous structs will still work for caching as the whole definition is stored
 	// including tags
-	s, ok := e.e.structCache.Get(typ)
+	cacheKey := cacheKey{typ: typ, tagName: e.e.tagName, mode: e.e.mode}
+	s, ok := e.e.structCache.Get(cacheKey)
 	if !ok {
 		s = e.e.structCache.parseStruct(e.e.mode, v, typ, e.e.tagName)
 	}

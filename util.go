@@ -3,6 +3,7 @@ package form
 import (
 	"reflect"
 	"strconv"
+	"time"
 )
 
 // ExtractType gets the actual underlying type of field value.
@@ -59,4 +60,29 @@ func hasValue(field reflect.Value) bool {
 		}
 		return !field.IsZero()
 	}
+}
+
+// timeLikeType reports whether t is time.Time or a named type defined on top
+// of it (e.g. `type MyTime time.Time`), including pointer forms of either.
+func timeLikeType(t reflect.Type) bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t == timeType || t.Kind() == reflect.Struct && t.ConvertibleTo(timeType)
+}
+
+// parseTimeValue parses values[idx] as RFC3339 and assigns it to v,
+// supporting time.Time, named types derived from time.Time and their pointers
+// (the pointer itself is allocated/handled by the caller through recursion).
+func parseTimeValue(v reflect.Value, value string) reflect.Value {
+	t, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return reflect.Value{}
+	}
+
+	tt := reflect.ValueOf(t)
+	if v.Type() != timeType {
+		tt = tt.Convert(v.Type())
+	}
+	return tt
 }

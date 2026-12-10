@@ -902,6 +902,172 @@ func TestDecoderNativeTime(t *testing.T) {
 	Equal(t, (*test.TimePtr).Equal(tm), true)
 }
 
+// A named type defined on time.Time, and its pointer, must decode through the
+// same RFC3339 path as time.Time itself instead of falling through to struct
+// traversal (which leaves zero values / epoch 1970 in the database).
+func TestDecoderNamedTimeType(t *testing.T) {
+
+	type MyTime time.Time
+
+	type Test struct {
+		Time     MyTime   `form:"time"`
+		TimePtr  *MyTime  `form:"time_ptr"`
+		TimePtr2 **MyTime `form:"time_ptr2"`
+	}
+
+	values := url.Values{
+		"time":      []string{"2006-01-02T15:04:05Z"},
+		"time_ptr":  []string{"2007-03-04T16:05:06Z"},
+		"time_ptr2": []string{"2008-04-05T17:06:07Z"},
+	}
+
+	var test Test
+
+	decoder := NewDecoder()
+
+	err := decoder.Decode(&test, values)
+	Equal(t, err, nil)
+
+	tm, _ := time.Parse(time.RFC3339, "2006-01-02T15:04:05Z")
+	Equal(t, time.Time(test.Time).Equal(tm), true)
+
+	ptrTm, _ := time.Parse(time.RFC3339, "2007-03-04T16:05:06Z")
+	NotEqual(t, test.TimePtr, nil)
+	Equal(t, time.Time(*test.TimePtr).Equal(ptrTm), true)
+
+	ptr2Tm, _ := time.Parse(time.RFC3339, "2008-04-05T17:06:07Z")
+	NotEqual(t, test.TimePtr2, nil)
+	NotEqual(t, *test.TimePtr2, nil)
+	Equal(t, time.Time(**test.TimePtr2).Equal(ptr2Tm), true)
+}
+
+// A malformed named-time value must still surface through DecodeErrors;
+// the error collection path is intentionally left untouched.
+func TestDecoderNamedTimeTypeBadValue(t *testing.T) {
+
+	type MyTime time.Time
+
+	type Test struct {
+		Time MyTime `form:"time"`
+	}
+
+	var test Test
+
+	decoder := NewDecoder()
+
+	err := decoder.Decode(&test, url.Values{"time": []string{"not-a-time"}})
+	NotEqual(t, err, nil)
+
+	decodeErrs, ok := err.(DecodeErrors)
+	Equal(t, ok, true)
+	NotEqual(t, decodeErrs["time"], nil)
+}
+
+// The same struct type is served by two interfaces: the legacy interface
+// reads "form" tags while the new one reads "query" tags. Each tag must get
+// its own cached metadata, including when the active tag is switched at
+// runtime (rolling release) without a process restart.
+func TestDecoderTagSwitchCacheIsolation(t *testing.T) {
+
+	type Payload struct {
+		// Same external key on both interfaces, fed from different sources.
+		Name string `form:"shared" query:"shared"`
+		// Cross-wired tags: legacy's neighbor key equals the new interface's
+		// field key, so a stale cache would bind the wrong field.
+		LegacyOnly string `form:"shared_neighbor" query:"new_only"`
+	}
+
+	decoder := NewDecoder()
+
+	// Legacy interface touches the type first.
+	var legacy Payload
+	err := decoder.Decode(&legacy, url.Values{
+		"shared":          []string{"legacy-shared"},
+		"shared_neighbor": []string{"legacy-neighbor"},
+	})
+	Equal(t, err, nil)
+	Equal(t, legacy.Name, "legacy-shared")
+	Equal(t, legacy.LegacyOnly, "legacy-neighbor")
+
+	// Rolling release: the decoder switches to the new interface's tag.
+	decoder.SetTagName("query")
+
+	var fresh Payload
+	err = decoder.Decode(&fresh, url.Values{
+		"shared":   []string{"new-shared"},
+		"new_only": []string{"new-only"},
+	})
+	Equal(t, err, nil)
+	Equal(t, fresh.Name, "new-shared")
+	Equal(t, fresh.LegacyOnly, "new-only")
+
+	// A second release switches back to the legacy tag without a restart.
+	decoder.SetTagName("form")
+
+	var again Payload
+	err = decoder.Decode(&again, url.Values{
+		"shared":          []string{"legacy-shared-2"},
+		"shared_neighbor": []string{"legacy-neighbor-2"},
+	})
+	Equal(t, err, nil)
+	Equal(t, again.Name, "legacy-shared-2")
+	Equal(t, again.LegacyOnly, "legacy-neighbor-2")
+}
+
+// Two decoders running side by side during a rolling release must never share
+// cached field names even though they decode the exact same request shape.
+func TestDecoderDistinctTagDecoders(t *testing.T) {
+
+	type Payload struct {
+		Name string `form:"old_name" query:"new_name"`
+	}
+
+	values := url.Values{
+		"old_name": []string{"legacy"},
+		"new_name": []string{"new"},
+	}
+
+	legacyDecoder := NewDecoder()
+	newDecoder := NewDecoder()
+	newDecoder.SetTagName("query")
+
+	var legacy, fresh Payload
+	Equal(t, legacyDecoder.Decode(&legacy, values), nil)
+	Equal(t, newDecoder.Decode(&fresh, values), nil)
+
+	Equal(t, legacy.Name, "legacy")
+	Equal(t, fresh.Name, "new")
+}
+
+// The ignore "-" tag keeps its original semantics regardless of which tag
+// name is active.
+func TestDecoderIgnoreTagAcrossTagNames(t *testing.T) {
+
+	type Test struct {
+		Visible string `form:"visible" query:"visible"`
+		Hidden  string `form:"-" query:"-"`
+	}
+
+	values := url.Values{
+		"visible": []string{"seen"},
+		"Hidden":  []string{"ignored"},
+	}
+
+	decoder := NewDecoder()
+
+	var viaForm Test
+	Equal(t, decoder.Decode(&viaForm, values), nil)
+	Equal(t, viaForm.Visible, "seen")
+	Equal(t, viaForm.Hidden, "")
+
+	decoder.SetTagName("query")
+
+	var viaQuery Test
+	Equal(t, decoder.Decode(&viaQuery, values), nil)
+	Equal(t, viaQuery.Visible, "seen")
+	Equal(t, viaQuery.Hidden, "")
+}
+
 func TestDecoderErrors(t *testing.T) {
 
 	type TestError struct {

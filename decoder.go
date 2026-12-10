@@ -153,7 +153,8 @@ func (d *decoder) traverseStruct(v reflect.Value, typ reflect.Type, namespace []
 
 	// anonymous structs will still work for caching as the whole definition is stored
 	// including tags
-	s, ok := d.d.structCache.Get(typ)
+	cacheKey := cacheKey{typ: typ, tagName: d.d.tagName, mode: d.d.mode}
+	s, ok := d.d.structCache.Get(cacheKey)
 	if !ok {
 		s = d.d.structCache.parseStruct(d.d.mode, v, typ, d.d.tagName)
 	}
@@ -589,19 +590,23 @@ func (d *decoder) setFieldByType(current reflect.Value, namespace []byte, idx in
 	case reflect.Struct:
 		typ := v.Type()
 
-		// if we get here then no custom time function declared so use RFC3339 by default
-		if typ == timeType {
+		// if we get here then no custom time function declared so use RFC3339 by default.
+		// This also covers named types defined on time.Time (e.g. type MyTime time.Time);
+		// their pointer forms reach here through the reflect.Pointer branch above.
+		if timeLikeType(typ) {
 
-			if !ok || len(arr[idx]) == 0 {
+			if !ok || idx >= len(arr) || len(arr[idx]) == 0 {
 				return
 			}
 
-			t, err := time.Parse(time.RFC3339, arr[idx])
-			if err != nil {
+			tv := parseTimeValue(v, arr[idx])
+			if !tv.IsValid() {
+				_, err := time.Parse(time.RFC3339, arr[idx])
 				d.setError(namespace, err)
+				return
 			}
 
-			v.Set(reflect.ValueOf(t))
+			v.Set(tv)
 			set = true
 			return
 		}

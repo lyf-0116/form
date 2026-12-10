@@ -33,8 +33,18 @@ type cachedStruct struct {
 	fields cacheFields
 }
 
+// cacheKey identifies a struct's cached metadata. The same type can be
+// decoded through different struct tags (e.g. "form" vs "query") or modes,
+// and each combination must keep its own entry; keying on the type alone
+// makes the first tag that touches a type "stick" until the process restarts.
+type cacheKey struct {
+	typ     reflect.Type
+	tagName string
+	mode    Mode
+}
+
 type structCacheMap struct {
-	m     atomic.Value // map[reflect.Type]*cachedStruct
+	m     atomic.Value // map[cacheKey]*cachedStruct
 	lock  sync.Mutex
 	tagFn TagNameFunc
 }
@@ -45,21 +55,21 @@ type TagNameFunc func(field reflect.StructField) string
 func newStructCacheMap() *structCacheMap {
 
 	sc := new(structCacheMap)
-	sc.m.Store(make(map[reflect.Type]*cachedStruct))
+	sc.m.Store(make(map[cacheKey]*cachedStruct))
 
 	return sc
 }
 
-func (s *structCacheMap) Get(key reflect.Type) (value *cachedStruct, ok bool) {
-	value, ok = s.m.Load().(map[reflect.Type]*cachedStruct)[key]
+func (s *structCacheMap) Get(key cacheKey) (value *cachedStruct, ok bool) {
+	value, ok = s.m.Load().(map[cacheKey]*cachedStruct)[key]
 	return
 }
 
-func (s *structCacheMap) Set(key reflect.Type, value *cachedStruct) {
+func (s *structCacheMap) Set(key cacheKey, value *cachedStruct) {
 
-	m := s.m.Load().(map[reflect.Type]*cachedStruct)
+	m := s.m.Load().(map[cacheKey]*cachedStruct)
 
-	nm := make(map[reflect.Type]*cachedStruct, len(m)+1)
+	nm := make(map[cacheKey]*cachedStruct, len(m)+1)
 	for k, v := range m {
 		nm[k] = v
 	}
@@ -73,7 +83,8 @@ func (s *structCacheMap) parseStruct(mode Mode, current reflect.Value, key refle
 
 	// could have been multiple trying to access, but once first is done this ensures struct
 	// isn't parsed again.
-	cs, ok := s.Get(key)
+	cacheKey := cacheKey{typ: key, tagName: tagName, mode: mode}
+	cs, ok := s.Get(cacheKey)
 	if ok {
 		s.lock.Unlock()
 		return cs
@@ -125,7 +136,7 @@ func (s *structCacheMap) parseStruct(mode Mode, current reflect.Value, key refle
 	}
 
 	sort.Sort(cs.fields)
-	s.Set(typ, cs)
+	s.Set(cacheKey, cs)
 
 	s.lock.Unlock()
 

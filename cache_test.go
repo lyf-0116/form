@@ -50,3 +50,38 @@ func TestDecoderMultipleSimultaniousParseStructRequests(t *testing.T) {
 
 	close(proceed)
 }
+
+func TestStructCacheParsesPerTagNameAndMode(t *testing.T) {
+
+	type Struct struct {
+		Name string `form:"old_name" query:"new_name"`
+	}
+
+	sc := newStructCacheMap()
+
+	var test Struct
+	sv := reflect.ValueOf(test)
+	typ := sv.Type()
+
+	formCached := sc.parseStruct(ModeImplicit, sv, typ, "form")
+	queryCached := sc.parseStruct(ModeImplicit, sv, typ, "query")
+
+	NotEqual(t, formCached, queryCached)
+	Equal(t, formCached.fields[0].name, "old_name")
+	Equal(t, queryCached.fields[0].name, "new_name")
+
+	// repeat lookups return the cached entry for each tag rather than
+	// whichever tag happened to parse the type first.
+	formAgain, ok := sc.Get(cacheKey{typ: typ, tagName: "form", mode: ModeImplicit})
+	Equal(t, ok, true)
+	Equal(t, formAgain, formCached)
+
+	queryAgain, ok := sc.Get(cacheKey{typ: typ, tagName: "query", mode: ModeImplicit})
+	Equal(t, ok, true)
+	Equal(t, queryAgain, queryCached)
+
+	explicit := sc.parseStruct(ModeExplicit, sv, typ, "form")
+	explicitAgain, ok := sc.Get(cacheKey{typ: typ, tagName: "form", mode: ModeExplicit})
+	Equal(t, ok, true)
+	Equal(t, explicit, explicitAgain)
+}
