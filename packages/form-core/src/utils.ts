@@ -275,6 +275,10 @@ interface AsyncValidatorArrayPartialOptions<T> {
   asyncDebounceMs?: number
 }
 
+// Keep change-triggered async validation from issuing a request on every
+// keystroke. Explicit debounce options (including 0) still win.
+const DEFAULT_CHANGE_ASYNC_DEBOUNCE_MS = 300
+
 /**
  * @private
  */
@@ -438,7 +442,11 @@ export function getAsyncValidatorArray<T>(
 
       switch (validatorCause) {
         case 'change':
-          debounceMs = onChangeAsyncDebounceMs ?? defaultDebounceMs
+          debounceMs =
+            onChangeAsyncDebounceMs ??
+            (asyncDebounceMs === undefined
+              ? DEFAULT_CHANGE_ASYNC_DEBOUNCE_MS
+              : defaultDebounceMs)
           break
         case 'blur':
           debounceMs = onBlurAsyncDebounceMs ?? defaultDebounceMs

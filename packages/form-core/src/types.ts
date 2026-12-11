@@ -1277,4 +1277,9 @@ export interface FieldInfo<TParentData> {
     any
   > | null
   validationMetaMap: Record<ValidationErrorMapKeys, ValidationMeta | undefined>
+  /**
+   * Incremented whenever this field's value changes. Async validators use it
+   * to reject results that belong to an older value.
+   */
+  validationVersion?: number
 }

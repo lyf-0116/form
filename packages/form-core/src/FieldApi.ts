@@ -218,10 +218,12 @@ export interface FieldValidators<
    * An optional number to represent how long the `onChangeAsync` should wait before running
    *
    * If set to a number larger than 0, will debounce the async validation event by this length of time in milliseconds
+   * Change async validation is debounced by 300ms by default. Set this (or `asyncDebounceMs`) to `0` to disable it.
    */
   onChangeAsyncDebounceMs?: number
   /**
-   * An optional list of field names that should trigger this field's `onChange` and `onChangeAsync` events when its value changes
+   * An optional list of field names that should trigger this field's `onChange` and `onChangeAsync` events when its value changes.
+   * When one of those fields changes, this field's value is also reset to an empty value.
    */
   onChangeListenTo?: DeepKeys<TParentData>[]
   /**
@@ -1500,6 +1502,7 @@ export class FieldApi<
       fieldInfo.validationMetaMap[errorMapKey] = {
         lastAbortController: controller,
       }
+      const validationVersion = field.getInfo().validationVersion ?? 0
 
       promises.push(
         new Promise<ValidationError | undefined>(async (resolve) => {
@@ -1513,7 +1516,13 @@ export class FieldApi<
 
               field.timeoutIds.validations[validateObj.cause] = setTimeout(
                 async () => {
-                  if (controller.signal.aborted) return rawResolve(undefined)
+                  if (
+                    controller.signal.aborted ||
+                    (field.getInfo().validationVersion ?? 0) !==
+                      validationVersion
+                  ) {
+                    return rawResolve(undefined)
+                  }
                   try {
                     rawResolve(
                       await this.runValidator({
@@ -1537,7 +1546,12 @@ export class FieldApi<
           } catch (e: unknown) {
             rawError = e as ValidationError
           }
-          if (controller.signal.aborted) return resolve(undefined)
+          if (
+            controller.signal.aborted ||
+            (field.getInfo().validationVersion ?? 0) !== validationVersion
+          ) {
+            return resolve(undefined)
+          }
 
           const fieldLevelError = normalizeError(rawError)
           const formLevelError =

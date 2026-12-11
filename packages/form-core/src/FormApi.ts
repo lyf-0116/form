@@ -208,6 +208,7 @@ export interface FormValidators<
   onChangeAsync?: TOnChangeAsync
   /**
    * The default time in milliseconds that if set to a number larger than 0, will debounce the async validation event by this length of time in milliseconds.
+   * Change async validation is debounced by 300ms by default. Set this to `0` to disable it.
    */
   onChangeAsyncDebounceMs?: number
   /**
@@ -1060,6 +1061,23 @@ export class FormApi<
   }
   /**
    * @private
+   * Field-meta writes collected while validating many fields. They are
+   * flushed in one store update so deriving the whole form's meta does not
+   * happen once per field.
+   */
+  private _fieldMetaBatch:
+    | Map<DeepKeys<TFormData>, AnyFieldLikeMetaBase>
+    | undefined
+  private _fieldMetaBatchDepth = 0
+  private _clearingLinkedFieldValues = new Set<DeepKeys<TFormData>>()
+  /**
+   * @private
+   * Incremented whenever form values change. Async validators capture this
+   * before awaiting and discard their result if it has moved on.
+   */
+  private _validationVersion = 0
+  /**
+   * @private
    */
   _formId: string
   /**
@@ -1811,6 +1829,11 @@ export class FormApi<
     const { fieldMeta: currentFieldMeta } = this.state
     const fieldMetaBase = this.resetFieldMeta(currentFieldMeta)
 
+    this._validationVersion++
+    for (const fieldInfo of Object.values(this.fieldInfo) as FieldInfo<any>[]) {
+      fieldInfo.validationVersion = (fieldInfo.validationVersion ?? 0) + 1
+    }
+
     if (values && !opts?.keepDefaultValues) {
       this.options = {
         ...this.options,
@@ -1855,32 +1878,46 @@ export class FormApi<
    */
   validateAllFields = async (cause: ValidationCause) => {
     const fieldValidationPromises: Promise<ValidationError[]>[] = [] as any
+    const fields = (Object.values(this.fieldInfo) as FieldInfo<any>[]).flatMap(
+      (field) => (field.instance ? [field.instance] : []),
+    )
 
-    batch(() => {
-      void (Object.values(this.fieldInfo) as FieldInfo<any>[]).forEach(
-        (field) => {
-          if (!field.instance) return
-          const fieldInstance = field.instance
+    const fieldMetaBase = { ...this.baseStore.state.fieldMetaBase }
+    let touchedFields = false
+    for (const field of fields) {
+      const fieldName = field.name as DeepKeys<TFormData>
+      const meta = fieldMetaBase[fieldName]
+      if (meta?.isTouched) continue
+      fieldMetaBase[fieldName] = {
+        ...defaultFieldMeta,
+        ...meta,
+        isTouched: true,
+      }
+      touchedFields = true
+    }
+    if (touchedFields) {
+      this.baseStore.setState((prev) => ({ ...prev, fieldMetaBase }))
+    }
 
+    this.beginFieldMetaBatch()
+    try {
+      batch(() => {
+        void fields.forEach((field) => {
           // Validate the field
           fieldValidationPromises.push(
             // Remember, `validate` is either a sync operation or a promise
-            Promise.resolve().then(() =>
-              fieldInstance.validate(cause, {
+            Promise.resolve(
+              field.validate(cause, {
                 skipFormValidation: true,
                 skipGroupValidation: true,
               }),
             ),
           )
-
-          // If any fields are not touched
-          if (!field.instance.store.state.meta.isTouched) {
-            // Mark them as touched
-            field.instance.setMeta((prev) => ({ ...prev, isTouched: true }))
-          }
-        },
-      )
-    })
+        })
+      })
+    } finally {
+      this.endFieldMetaBatch()
+    }
 
     const fieldErrorMapMap = await Promise.all(fieldValidationPromises)
     return fieldErrorMapMap.flat()
@@ -2031,15 +2068,21 @@ export class FormApi<
           )
         }
 
+        const fieldMetaUpdates: Record<string, AnyFieldLikeMetaBase> =
+          Object.create(null)
+        let hasFieldMetaUpdates = false
+
         for (const field of allFieldsToProcess) {
-          if (
-            this.baseStore.state.fieldMetaBase[field] === undefined &&
-            !fieldErrors?.[field]
-          ) {
+          const baseFieldMeta = this.baseStore.state.fieldMetaBase[field]
+          if (baseFieldMeta === undefined && !fieldErrors?.[field]) {
             continue
           }
 
-          const fieldMeta = this.getFieldMeta(field) ?? defaultFieldMeta
+          // Read the derived meta until the first queued write. Afterwards
+          // the queued base meta is the source of truth for this loop.
+          const fieldMeta =
+            (hasFieldMetaUpdates ? baseFieldMeta : this.getFieldMeta(field)) ??
+            defaultFieldMeta
           const {
             errorMap: currentErrorMap,
             errorSourceMap: currentErrorMapSource,
@@ -2068,7 +2111,8 @@ export class FormApi<
           // This conditional check is required, otherwise we get runtime errors.
           // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
           if (currentErrorMap?.[errorMapKey] !== newErrorValue) {
-            this.setFieldMeta(field, (prev = defaultFieldMeta) => ({
+            const prev = baseFieldMeta ?? defaultFieldMeta
+            fieldMetaUpdates[field] = {
               ...prev,
               errorMap: {
                 ...prev.errorMap,
@@ -2078,8 +2122,16 @@ export class FormApi<
                 ...prev.errorSourceMap,
                 [errorMapKey]: newSource,
               },
-            }))
+            }
+            hasFieldMetaUpdates = true
           }
+        }
+
+        if (hasFieldMetaUpdates) {
+          this.baseStore.setState((prev) => ({
+            ...prev,
+            fieldMetaBase: { ...prev.fieldMetaBase, ...fieldMetaUpdates },
+          }))
         }
 
         if (!validateOpts?.dontUpdateFormErrorMap) {
@@ -2174,6 +2226,7 @@ export class FormApi<
       group: validateOpts?.group,
       validationLogic: this.options.validationLogic || defaultValidationLogic,
     })
+    const validationVersion = this._validationVersion
 
     if (!this.state.isFormValidating) {
       this.baseStore.setState((prev) => ({ ...prev, isFormValidating: true }))
@@ -2210,7 +2263,12 @@ export class FormApi<
           try {
             rawError = await new Promise((rawResolve, rawReject) => {
               setTimeout(async () => {
-                if (controller.signal.aborted) return rawResolve(undefined)
+                if (
+                  controller.signal.aborted ||
+                  this._validationVersion !== validationVersion
+                ) {
+                  return rawResolve(undefined)
+                }
                 try {
                   rawResolve(
                     await this.runValidator({
@@ -2231,6 +2289,12 @@ export class FormApi<
             })
           } catch (e: unknown) {
             rawError = e as ValidationError
+          }
+          if (
+            controller.signal.aborted ||
+            this._validationVersion !== validationVersion
+          ) {
+            return resolve(undefined)
           }
           const { formError, fieldErrors: fieldErrorsFromNormalizeError } =
             normalizeError<TFormData>(rawError)
@@ -2256,15 +2320,23 @@ export class FormApi<
             fields = fields.filter(validateOpts.filterFieldNames)
           }
 
+          const fieldMetaUpdates: Record<string, AnyFieldLikeMetaBase> =
+            Object.create(null)
+          let hasFieldMetaUpdates = false
+
           for (const field of fields) {
+            const baseFieldMeta = this.baseStore.state.fieldMetaBase[field]
             if (
-              this.baseStore.state.fieldMetaBase[field] === undefined &&
+              baseFieldMeta === undefined &&
               !fieldErrorsFromFormValidators?.[field]
             ) {
               continue
             }
 
-            const fieldMeta = this.getFieldMeta(field) ?? defaultFieldMeta
+            const fieldMeta =
+              (hasFieldMetaUpdates
+                ? baseFieldMeta
+                : this.getFieldMeta(field)) ?? defaultFieldMeta
             const {
               errorMap: currentErrorMap,
               errorSourceMap: currentErrorMapSource,
@@ -2284,7 +2356,8 @@ export class FormApi<
 
             // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
             if (currentErrorMap?.[errorMapKey] !== newErrorValue) {
-              this.setFieldMeta(field, (prev = defaultFieldMeta) => ({
+              const prev = baseFieldMeta ?? defaultFieldMeta
+              fieldMetaUpdates[field] = {
                 ...prev,
                 errorMap: {
                   ...prev.errorMap,
@@ -2294,8 +2367,16 @@ export class FormApi<
                   ...prev.errorSourceMap,
                   [errorMapKey]: newSource,
                 },
-              }))
+              }
+              hasFieldMetaUpdates = true
             }
+          }
+
+          if (hasFieldMetaUpdates) {
+            this.baseStore.setState((prev) => ({
+              ...prev,
+              fieldMetaBase: { ...prev.fieldMetaBase, ...fieldMetaUpdates },
+            }))
           }
 
           if (!validateOpts?.dontUpdateFormErrorMap) {
@@ -2418,6 +2499,13 @@ export class FormApi<
    * Handles the form submission, performs validation, and calls the appropriate onSubmit or onSubmitInvalid callbacks.
    */
   _handleSubmit = async (submitMeta?: TSubmitMeta): Promise<void> => {
+    const wasSubmittable = this.state.canSubmit
+    const hadOnMountError = Boolean(
+      this.state.errorMap.onMount ||
+      (Object.values(this.state.fieldMeta) as AnyFieldLikeMeta[]).some(
+        (meta) => meta.errorMap.onMount,
+      ),
+    )
     this.baseStore.setState((old) => ({
       ...old,
       // Submission attempts mark the form as not submitted
@@ -2427,37 +2515,8 @@ export class FormApi<
       isSubmitSuccessful: false, // Reset isSubmitSuccessful at the start of submission
     }))
 
-    batch(() => {
-      void (Object.values(this.fieldInfo) as FieldInfo<any>[]).forEach(
-        (field) => {
-          if (!field.instance) return
-          // If any fields are not touched
-          if (!field.instance.store.state.meta.isTouched) {
-            // Mark them as touched
-            field.instance.setMeta((prev) => ({ ...prev, isTouched: true }))
-          }
-        },
-      )
-    })
-
     const submitMetaArg =
       submitMeta ?? (this.options.onSubmitMeta as TSubmitMeta)
-
-    if (!this.state.canSubmit && !this._devtoolsSubmissionOverride) {
-      // On re-submission (submissionAttempts > 1), skip the early return so
-      // validateAllFields can re-run and clear stale field errors (e.g. from a
-      // previous onBlur validation that is no longer relevant). The
-      // isFieldsValid check below will call onSubmitInvalid if the form is
-      // still invalid after re-validation.
-      if (this.baseStore.state.submissionAttempts <= 1) {
-        this.options.onSubmitInvalid?.({
-          value: this.state.values,
-          formApi: this,
-          meta: submitMetaArg,
-        })
-        return
-      }
-    }
 
     this.baseStore.setState((d) => ({ ...d, isSubmitting: true }))
 
@@ -2467,7 +2526,14 @@ export class FormApi<
 
     await this.validateAllFields('submit')
 
-    if (!this.state.isFieldsValid) {
+    const shouldStopBeforeFormValidation =
+      !this.state.isFieldsValid ||
+      (!wasSubmittable &&
+        hadOnMountError &&
+        !this._devtoolsSubmissionOverride &&
+        this.baseStore.state.submissionAttempts <= 1)
+
+    if (shouldStopBeforeFormValidation) {
       done()
 
       this.options.onSubmitInvalid?.({
@@ -2565,11 +2631,135 @@ export class FormApi<
   }
 
   /**
+   * @private
+   * Starts collecting field-meta writes into a single store update.
+   */
+  private beginFieldMetaBatch = () => {
+    this._fieldMetaBatchDepth++
+    if (this._fieldMetaBatchDepth === 1) {
+      this._fieldMetaBatch = new Map()
+    }
+  }
+
+  /**
+   * @private
+   * Applies all field-meta writes collected since the matching
+   * `beginFieldMetaBatch` in one go.
+   */
+  private endFieldMetaBatch = () => {
+    this._fieldMetaBatchDepth = Math.max(0, this._fieldMetaBatchDepth - 1)
+    if (this._fieldMetaBatchDepth > 0) return
+
+    const updates = this._fieldMetaBatch
+    this._fieldMetaBatch = undefined
+    if (!updates || updates.size === 0) return
+
+    this.baseStore.setState((prev) => {
+      const fieldMetaBase = { ...prev.fieldMetaBase }
+      for (const [field, meta] of updates) {
+        fieldMetaBase[field] = meta
+      }
+      return { ...prev, fieldMetaBase }
+    })
+  }
+
+  /**
+   * @private
+   */
+  private getBatchedFieldMeta = <TField extends DeepKeys<TFormData>>(
+    field: TField,
+    base: AnyFieldLikeMetaBase,
+  ): AnyFieldLikeMeta => {
+    const previous = this.state.fieldMeta[field]
+    let errors = previous?.errors
+
+    if (!previous || previous.errorMap !== base.errorMap) {
+      errors = Object.values(base.errorMap).filter(
+        (value) => value !== undefined,
+      )
+      const fieldInstance = this.getFieldInfo(field).instance
+      if (!fieldInstance || !fieldInstance.options.disableErrorFlat) {
+        errors = errors.flat(1)
+      }
+    }
+
+    const value = this.getFieldValue(field)
+    const defaultValue =
+      this.getFieldInfo(field).instance?.options.defaultValue ??
+      getBy(this.options.defaultValues, field)
+
+    return {
+      ...previous,
+      ...base,
+      errors: errors ?? [],
+      isPristine: !base.isDirty,
+      isValid: !isNonEmptyArray(errors),
+      isDefaultValue: evaluate(value, defaultValue),
+    } as AnyFieldLikeMeta
+  }
+
+  /**
    * Gets the value of the specified field.
    */
   getFieldValue = <TField extends DeepKeys<TFormData>>(
     field: TField,
   ): DeepValue<TFormData, TField> => getBy(this.state.values, field)
+
+  private getEmptyLinkedFieldValue = <TField extends DeepKeys<TFormData>>(
+    field: TField,
+  ): DeepValue<TFormData, TField> => {
+    const currentValue = this.getFieldValue(field)
+    if (typeof currentValue === 'string') return '' as never
+    if (Array.isArray(currentValue)) return [] as never
+    if (typeof currentValue === 'object' && currentValue !== null) {
+      return {} as never
+    }
+    return undefined as never
+  }
+
+  private clearLinkedFieldValues = (source: DeepKeys<TFormData>) => {
+    const pending = [source]
+    const visited = new Set<DeepKeys<TFormData>>([source])
+
+    while (pending.length) {
+      const upstream = pending.pop()!
+      for (const fieldInfo of Object.values(
+        this.fieldInfo,
+      ) as FieldInfo<any>[]) {
+        const instance = fieldInfo.instance
+        if (!instance) continue
+
+        const field = instance.name as DeepKeys<TFormData>
+        if (visited.has(field)) continue
+        const validators = (
+          instance.options as {
+            validators?: {
+              onChangeListenTo?: DeepKeys<TFormData>[]
+            }
+          }
+        ).validators
+        if (!validators?.onChangeListenTo?.includes(upstream)) {
+          continue
+        }
+
+        visited.add(field)
+        const previousValue = this.getFieldValue(field)
+        const emptyValue = this.getEmptyLinkedFieldValue(field)
+        if (evaluate(previousValue, emptyValue)) continue
+
+        this._clearingLinkedFieldValues.add(field)
+        try {
+          this.setFieldValue(field, emptyValue, {
+            dontRunListeners: true,
+            dontValidate: true,
+          })
+        } finally {
+          this._clearingLinkedFieldValues.delete(field)
+        }
+        pending.push(field)
+      }
+    }
+  }
 
   /**
    * Gets the metadata of the specified field.
@@ -2577,6 +2767,10 @@ export class FormApi<
   getFieldMeta = <TField extends DeepKeys<TFormData>>(
     field: TField,
   ): AnyFieldLikeMeta | undefined => {
+    const batchedBase = this._fieldMetaBatch?.get(field)
+    if (batchedBase) {
+      return this.getBatchedFieldMeta(field, batchedBase)
+    }
     return this.state.fieldMeta[field]
   }
 
@@ -2615,6 +2809,19 @@ export class FormApi<
     field: TField,
     updater: Updater<AnyFieldLikeMetaBase>,
   ) => {
+    if (this._fieldMetaBatch) {
+      const previous = this._fieldMetaBatch.has(field)
+        ? this._fieldMetaBatch.get(field)
+        : (this.baseStore.state.fieldMetaBase[field] as
+            | AnyFieldLikeMetaBase
+            | undefined)
+      this._fieldMetaBatch.set(
+        field,
+        functionalUpdate(updater, previous as never),
+      )
+      return
+    }
+
     this.baseStore.setState((prev) => {
       return {
         ...prev,
@@ -2657,6 +2864,11 @@ export class FormApi<
     const dontRunListeners = opts?.dontRunListeners ?? false
     const dontValidate = opts?.dontValidate ?? false
 
+    const previousValue = this.getFieldValue(field)
+    this._validationVersion++
+    const fieldInfo = this.getFieldInfo(field)
+    fieldInfo.validationVersion = (fieldInfo.validationVersion ?? 0) + 1
+
     batch(() => {
       if (!dontUpdateMeta) {
         this.setFieldMeta(field, (prev) => ({
@@ -2679,6 +2891,14 @@ export class FormApi<
       })
     })
 
+    if (
+      !dontUpdateMeta &&
+      !this._clearingLinkedFieldValues.has(field) &&
+      !evaluate(previousValue, this.getFieldValue(field))
+    ) {
+      this.clearLinkedFieldValues(field)
+    }
+
     if (!dontRunListeners) {
       this.getFieldInfo(field).instance?.triggerOnChangeListener()
     }
@@ -2695,12 +2915,23 @@ export class FormApi<
     })
 
     const fieldsToDelete = [...subFieldsToDelete, field]
+    this._validationVersion++
 
     // Cleanup the last fields
     this.baseStore.setState((prev) => {
       const newState = { ...prev }
       fieldsToDelete.forEach((f) => {
         newState.values = deleteBy(newState.values, f)
+        const fieldInfo = this.fieldInfo[f as never] as
+          | FieldInfo<TFormData>
+          | undefined
+        if (fieldInfo) {
+          for (const validationMeta of Object.values(
+            fieldInfo.validationMetaMap,
+          )) {
+            validationMeta?.lastAbortController.abort()
+          }
+        }
         delete this.fieldInfo[f as never]
         delete newState.fieldMetaBase[f as never]
       })
@@ -2936,6 +3167,10 @@ export class FormApi<
    * Resets the field value and meta to default state
    */
   resetField = <TField extends DeepKeys<TFormData>>(field: TField) => {
+    this._validationVersion++
+    const fieldInfo = this.getFieldInfo(field)
+    fieldInfo.validationVersion = (fieldInfo.validationVersion ?? 0) + 1
+
     this.baseStore.setState((prev) => {
       const fieldDefault =
         this.getFieldInfo(field).instance?.options.defaultValue
